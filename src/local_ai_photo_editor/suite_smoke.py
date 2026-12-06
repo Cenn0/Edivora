@@ -42,6 +42,14 @@ def _run_neural_worker(command: list[str]) -> None:
         raise RuntimeError("Neural worker subprocess failed.")
 
 
+def _run_ffmpeg(command: list[str], *, capture_audio: bool = False) -> bytes:
+    # FFmpeg diagnostics can include absolute paths; keep them out of public CI.
+    result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if capture_audio else subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=30, check=True)
+    return result.stdout if capture_audio else b""
+
+
 class _LayoutSurface:
     """Test exact client sizes without mistaking desktop bounds for UI defects."""
     def __init__(self, window):
@@ -176,9 +184,9 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
         report["restoration_model_sha256"] = MODEL_SHA256
         phase("generate_media")
         source = output / "synthetic-source.mp4"
-        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+        _run_ffmpeg([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
             "testsrc2=size=128x96:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-            "-t", "3", "-c:v", "mpeg4", "-c:a", "aac", str(source)], check=True, timeout=30)
+            "-t", "3", "-c:v", "mpeg4", "-c:a", "aac", str(source)])
         original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         clip = MediaClip.create("video", source, 3000)
         recipe = VideoAdjustments(exposure=12, saturation=-15, warmth=-20, denoise=15, sharpness=10)
@@ -191,8 +199,8 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
         _run_neural_worker([program, *args])
         report["neural_result"] = json.loads((job / "result.json").read_text("utf-8"))
         check(report["neural_result"]["frames"] == 12, "Wrong restored frame count.")
-        audio = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(job / "output.mp4"),
-            "-map", "0:a:0", "-f", "s16le", "pipe:1"], timeout=30)
+        audio = _run_ffmpeg([ffmpeg, "-v", "error", "-i", str(job / "output.mp4"),
+            "-map", "0:a:0", "-f", "s16le", "pipe:1"], capture_audio=True)
         check(len(audio) > 20_000, "Restored clip lost its audio.")
         check(hashlib.sha256(source.read_bytes()).hexdigest() == original_hash, "Original was changed.")
         phase("project_v2")

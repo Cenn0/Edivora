@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -44,6 +45,21 @@ class SuiteSmokePrivacyTests(unittest.TestCase):
         summary = suite_smoke._safe_failure_details("real_cpu_worker", timeout)
         self.assertEqual(summary["error_type"], "TimeoutExpired")
         self.assertNotIn("synthetic-hidden-marker", json.dumps(summary))
+
+    def test_ffmpeg_generation_discards_child_output(self) -> None:
+        command = ["synthetic-ffmpeg", "--fixture"]
+        with patch.object(suite_smoke.subprocess, "run", return_value=SimpleNamespace(stdout=None)) as run:
+            self.assertEqual(suite_smoke._run_ffmpeg(command), b"")
+        run.assert_called_once_with(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=30, check=True)
+
+    def test_ffmpeg_audio_captures_only_stdout_and_propagates_failure(self) -> None:
+        command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'pcm'); sys.stderr.write('synthetic-hidden-marker')"]
+        self.assertEqual(suite_smoke._run_ffmpeg(command, capture_audio=True), b"pcm")
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            suite_smoke._run_ffmpeg([sys.executable, "-c", "import sys; sys.stderr.write('synthetic-hidden-marker'); sys.exit(7)"], capture_audio=True)
+        self.assertEqual(raised.exception.returncode, 7)
+        self.assertIsNone(raised.exception.stderr)
 
     def test_smoke_report_does_not_serialize_raw_paths_or_tracebacks(self) -> None:
         source = inspect.getsource(suite_smoke.suite_smoke)
