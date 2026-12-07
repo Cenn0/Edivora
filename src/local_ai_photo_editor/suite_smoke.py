@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -48,6 +49,30 @@ def _run_ffmpeg(command: list[str], *, capture_audio: bool = False) -> bytes:
                             stdout=subprocess.PIPE if capture_audio else subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=30, check=True)
     return result.stdout if capture_audio else b""
+
+
+def _read_neural_result(path: Path) -> dict[str, object]:
+    # The worker response is not a trusted public diagnostic payload.
+    if path.is_symlink():
+        raise ValueError("Invalid neural worker result.")
+    with path.open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("Invalid neural worker result.")
+    result = json.loads(raw)
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("mode") != "render":
+        raise ValueError("Invalid neural worker result.")
+    evidence: dict[str, object] = {"ok": True, "mode": "render"}
+    for key in ("frames", "duration_ms", "width", "height"):
+        value = result.get(key)
+        if type(value) is not int or not 1 <= value <= 2**31 - 1:
+            raise ValueError("Invalid neural worker result.")
+        evidence[key] = value
+    seconds = result.get("seconds")
+    if type(seconds) not in (int, float) or not 0 <= seconds <= 2**31 - 1 or not math.isfinite(seconds):
+        raise ValueError("Invalid neural worker result.")
+    evidence["seconds"] = seconds
+    return evidence
 
 
 class _LayoutSurface:
@@ -197,7 +222,7 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
         (job / "request.json").write_text(json.dumps(request.to_dict()), encoding="utf-8")
         program, args = media_job_command("restore", job)
         _run_neural_worker([program, *args])
-        report["neural_result"] = json.loads((job / "result.json").read_text("utf-8"))
+        report["neural_result"] = _read_neural_result(job / "result.json")
         check(report["neural_result"]["frames"] == 12, "Wrong restored frame count.")
         audio = _run_ffmpeg([ffmpeg, "-v", "error", "-i", str(job / "output.mp4"),
             "-map", "0:a:0", "-f", "s16le", "pipe:1"], capture_audio=True)

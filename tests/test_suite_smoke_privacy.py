@@ -5,6 +5,8 @@ import inspect
 import json
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -60,6 +62,35 @@ class SuiteSmokePrivacyTests(unittest.TestCase):
             suite_smoke._run_ffmpeg([sys.executable, "-c", "import sys; sys.stderr.write('synthetic-hidden-marker'); sys.exit(7)"], capture_audio=True)
         self.assertEqual(raised.exception.returncode, 7)
         self.assertIsNone(raised.exception.stderr)
+
+    def test_worker_result_projects_only_validated_evidence(self) -> None:
+        expected = {"ok": True, "mode": "render", "frames": 12, "duration_ms": 400,
+                    "width": 128, "height": 96, "seconds": 1.25}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            path.write_text(json.dumps({**expected, "message": "synthetic-hidden-marker",
+                                        "extra": {"path": "synthetic-hidden-marker"}}), encoding="utf-8")
+            self.assertEqual(suite_smoke._read_neural_result(path), expected)
+            self.assertNotIn("synthetic-hidden-marker", json.dumps(suite_smoke._read_neural_result(path)))
+
+    def test_worker_result_rejects_malformed_and_oversized_evidence(self) -> None:
+        valid = {"ok": True, "mode": "render", "frames": 12, "duration_ms": 400,
+                 "width": 128, "height": 96, "seconds": 1.25}
+        cases = [[], {**valid, "ok": 1}, {**valid, "mode": "synthetic-hidden-marker"},
+                 {**valid, "frames": True}, {**valid, "width": "synthetic-hidden-marker"},
+                 {**valid, "height": 0}, {**valid, "seconds": float("nan")},
+                 {**valid, "seconds": float("inf")}, {**valid, "seconds": -1},
+                 {**valid, "extra": "x" * 8193}]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            for case in cases:
+                with self.subTest(case_type=type(case).__name__):
+                    path.write_text(json.dumps(case), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        suite_smoke._read_neural_result(path)
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                suite_smoke._read_neural_result(path)
 
     def test_smoke_report_does_not_serialize_raw_paths_or_tracebacks(self) -> None:
         source = inspect.getsource(suite_smoke.suite_smoke)
