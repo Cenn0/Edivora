@@ -9,11 +9,70 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
 import time
-import traceback
+
+
+_SAFE_PHASES = frozenset({
+    "verify_model", "generate_media", "real_cpu_worker", "project_v2",
+    "native_layout_matrix", "native_real_preview_dialog", "complete",
+})
+
+
+def _safe_failure_details(phase: object, exc: BaseException) -> dict[str, str]:
+    # suite-smoke.json may be printed into public CI logs on failure.
+    # Never serialize arbitrary exception messages, tracebacks or paths.
+    safe_phase = phase if isinstance(phase, str) and phase in _SAFE_PHASES else "unknown"
+    kind = type(exc).__name__
+    return {
+        "status": "error",
+        "error_phase": safe_phase,
+        "error_type": kind if kind.isascii() and kind.isidentifier() else "Exception",
+    }
+
+
+def _run_neural_worker(command: list[str]) -> None:
+    # Worker stderr may contain user-controlled file paths or local environment data.
+    result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=90, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("Neural worker subprocess failed.")
+
+
+def _run_ffmpeg(command: list[str], *, capture_audio: bool = False) -> bytes:
+    # FFmpeg diagnostics can include absolute paths; keep them out of public CI.
+    result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if capture_audio else subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=30, check=True)
+    return result.stdout if capture_audio else b""
+
+
+def _read_neural_result(path: Path) -> dict[str, object]:
+    # The worker response is not a trusted public diagnostic payload.
+    if path.is_symlink():
+        raise ValueError("Invalid neural worker result.")
+    with path.open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("Invalid neural worker result.")
+    result = json.loads(raw)
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("mode") != "render":
+        raise ValueError("Invalid neural worker result.")
+    evidence: dict[str, object] = {"ok": True, "mode": "render"}
+    for key in ("frames", "duration_ms", "width", "height"):
+        value = result.get(key)
+        if type(value) is not int or not 1 <= value <= 2**31 - 1:
+            raise ValueError("Invalid neural worker result.")
+        evidence[key] = value
+    seconds = result.get("seconds")
+    if type(seconds) not in (int, float) or not 0 <= seconds <= 2**31 - 1 or not math.isfinite(seconds):
+        raise ValueError("Invalid neural worker result.")
+    evidence["seconds"] = seconds
+    return evidence
 
 
 class _LayoutSurface:
@@ -77,7 +136,7 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
     from .ui.responsive import in_viewport
     from .ui.video_dialog import VideoEnhancementDialog
     output.mkdir(parents=True, exist_ok=False)
-    report = {"status": "running", "executable": executable, "qt": qVersion(),
+    report = {"status": "running", "executable": "standalone" if executable else "source", "qt": qVersion(),
               "platform": os.environ.get("QT_QPA_PLATFORM"), "scale": os.environ.get("QT_SCALE_FACTOR", "1"),
               "scope": "synthetic source or standalone suite regression; native top-level windows where the desktop fits, embedded native-Qt client layouts otherwise; not Windows 11 / quality / licence approval",
               "layout_observations": []}
@@ -150,9 +209,9 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
         report["restoration_model_sha256"] = MODEL_SHA256
         phase("generate_media")
         source = output / "synthetic-source.mp4"
-        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+        _run_ffmpeg([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
             "testsrc2=size=128x96:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-            "-t", "3", "-c:v", "mpeg4", "-c:a", "aac", str(source)], check=True, timeout=30)
+            "-t", "3", "-c:v", "mpeg4", "-c:a", "aac", str(source)])
         original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
         clip = MediaClip.create("video", source, 3000)
         recipe = VideoAdjustments(exposure=12, saturation=-15, warmth=-20, denoise=15, sharpness=10)
@@ -162,12 +221,11 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
         request = VideoJob(source, 0, 400, 100, recipe, 60, "render")
         (job / "request.json").write_text(json.dumps(request.to_dict()), encoding="utf-8")
         program, args = media_job_command("restore", job)
-        result = subprocess.run([program, *args], capture_output=True, timeout=90)
-        check(result.returncode == 0, result.stderr.decode("utf-8", errors="replace")[-1000:])
-        report["neural_result"] = json.loads((job / "result.json").read_text("utf-8"))
+        _run_neural_worker([program, *args])
+        report["neural_result"] = _read_neural_result(job / "result.json")
         check(report["neural_result"]["frames"] == 12, "Wrong restored frame count.")
-        audio = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(job / "output.mp4"),
-            "-map", "0:a:0", "-f", "s16le", "pipe:1"], timeout=30)
+        audio = _run_ffmpeg([ffmpeg, "-v", "error", "-i", str(job / "output.mp4"),
+            "-map", "0:a:0", "-f", "s16le", "pipe:1"], capture_audio=True)
         check(len(audio) > 20_000, "Restored clip lost its audio.")
         check(hashlib.sha256(source.read_bytes()).hexdigest() == original_hash, "Original was changed.")
         phase("project_v2")
@@ -248,9 +306,10 @@ def suite_smoke(output: Path, executable: str | None = None) -> int:
         report.update(status="ok", source_sha256=original_hash, actual_model_inference=True,
                       layouts=["640x480", "960x540", "1280x800", "1920x1080"], languages=["de", "en"])
         code = 0
-    except Exception:
-        report.update(status="error", traceback=traceback.format_exc())
-        print(report["traceback"], flush=True)
+    except Exception as exc:
+        details = _safe_failure_details(report.get("phase"), exc)
+        report.update(details)
+        print(f"Suite smoke failed ({details['error_phase']}: {details['error_type']}).", flush=True)
         code = 1
     finally:
         for window in reversed(windows):
