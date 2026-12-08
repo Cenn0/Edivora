@@ -18,13 +18,21 @@ _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+!-]*\Z")
 
 def render_version_inventory(distributions: Iterable | None = None) -> str:
     """Render only validated distribution names and versions, never origins."""
-    if distributions is None:
-        distributions = metadata.distributions()
+    # Metadata discovery, iteration and property access can raise errors
+    # containing local source paths or untrusted package metadata. Do not
+    # propagate those messages (or their chained traceback) into CI logs.
+    try:
+        if distributions is None:
+            distributions = metadata.distributions()
+        identities = [
+            (distribution.metadata.get("Name"), distribution.version)
+            for distribution in distributions
+        ]
+    except Exception:
+        raise ValueError("Cannot read installed distribution metadata") from None
 
     versions: dict[str, str] = {}
-    for distribution in distributions:
-        name = distribution.metadata.get("Name")
-        version = distribution.version
+    for name, version in identities:
         if (not isinstance(name, str) or not _NAME_RE.fullmatch(name)
                 or not isinstance(version, str) or not _VERSION_RE.fullmatch(version)):
             raise ValueError("Invalid installed distribution name or version")

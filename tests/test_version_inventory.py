@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+import traceback
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "tools" / "version_inventory.py"
@@ -50,6 +52,32 @@ class VersionInventoryTests(unittest.TestCase):
                 DummyDistribution("Same.Package", "1.0"),
                 DummyDistribution("same-package", "2.0"),
             ])
+
+    def test_metadata_read_errors_do_not_expose_exception_details(self):
+        class BrokenDistribution:
+            @property
+            def metadata(self):
+                raise OSError("synthetic-private-source-path")
+
+        def broken_iterator():
+            yield DummyDistribution("ok", "1.0")
+            raise RuntimeError("synthetic-private-source-path")
+
+        for entries in ([BrokenDistribution()], broken_iterator()):
+            with self.assertRaisesRegex(ValueError, "Cannot read installed distribution metadata") as error:
+                inventory.render_version_inventory(entries)
+            self.assertTrue(error.exception.__suppress_context__)
+            formatted = "".join(traceback.format_exception(error.exception))
+            self.assertNotIn("synthetic-private-source-path", formatted)
+
+    def test_metadata_discovery_error_is_sanitized(self):
+        with patch.object(inventory.metadata, "distributions",
+                          side_effect=OSError("synthetic-private-source-path")):
+            with self.assertRaisesRegex(ValueError, "Cannot read installed distribution metadata") as error:
+                inventory.render_version_inventory()
+        self.assertTrue(error.exception.__suppress_context__)
+        self.assertNotIn("synthetic-private-source-path",
+                         "".join(traceback.format_exception(error.exception)))
 
     def test_no_empty_inventory(self):
         with self.assertRaisesRegex(ValueError, "No installed"):
